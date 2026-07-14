@@ -23,7 +23,7 @@
 ├── .env.example               # 环境变量模板
 ├── requirements.txt           # Python 依赖
 └── g/
-    ├── email_service.py       # 临时邮箱服务（cloudflare_temp_email）
+    ├── email_service.py       # 临时邮箱服务（YYDS Mail）
     ├── turnstile_service.py   # Turnstile 验证服务
     ├── user_agreement_service.py
     └── nsfw_service.py        # NSFW 设置服务
@@ -31,7 +31,7 @@
 
 ## 依赖
 
-- [cloudflare_temp_email](https://github.com/dreamhunter2333/cloudflare_temp_email) — 临时邮箱服务，通过环境变量配置接入地址
+- [YYDS Mail](https://vip.215.im/docs) - 托管式临时邮箱服务，仅需一个 API Key，域名自动从 `GET /v1/domains` 选取
 - 本地 Turnstile Solver（内置 `api_solver.py`）或 [YesCaptcha](https://yescaptcha.com/)
 
 ## 安装
@@ -52,26 +52,16 @@ cp .env.example .env
 
 | 配置项 | 必填 | 说明 |
 |--------|------|------|
-| `MAIL_BASE_URL` | 是 | 临时邮箱服务地址，例如 `https://mail.example.com` |
-| `MAIL_ADMIN_PASSWORD` | 是 | Admin 密码（对应 worker 的 `ADMIN_PASSWORDS`，请求头 `x-admin-auth`） |
-| `MAIL_DOMAIN` | 是 | 邮箱域名，例如 `example.com` |
-| `MAIL_SITE_PASSWORD` | 否 | 站点密码（启用 `x-custom-auth` 时填写） |
+| `YYDSMAIL_API_KEY` | 是 | YYDS Mail API Key（`AC-` 前缀），在 https://vip.215.im/api-keys 创建 |
+| `YYDSMAIL_BASE_URL` | 否 | 自定义 API Base URL，默认 `https://maliapi.215.im/v1` |
 | `YESCAPTCHA_KEY` | 否 | YesCaptcha API Key；不填则使用本地 Solver（`http://127.0.0.1:5072`） |
 
-兼容别名（可选）：
-
-| 别名 | 等价于 |
-|------|--------|
-| `WORKER_DOMAIN` | `MAIL_BASE_URL` |
-| `ADMIN_PASSWORD` / `FREEMAIL_TOKEN` | `MAIL_ADMIN_PASSWORD` |
+> 临时邮箱域名由程序自动从公开接口 `GET /v1/domains` 选取可用域名，无需手动配置。
 
 `.env` 示例：
 
 ```env
-MAIL_BASE_URL=https://mail.example.com
-MAIL_ADMIN_PASSWORD=your-admin-password
-MAIL_DOMAIN=example.com
-MAIL_SITE_PASSWORD=
+YYDSMAIL_API_KEY=AC-your-api-key
 YESCAPTCHA_KEY=
 ```
 
@@ -133,6 +123,6 @@ Grok 注册机
 
 ## 注意事项
 
-1. 必须先配置可用的 cloudflare_temp_email 服务，并在 `.env` 中填写 `MAIL_BASE_URL`、`MAIL_DOMAIN`、`MAIL_ADMIN_PASSWORD`
+1. 必须在 https://vip.215.im/api-keys 创建 API Key 并填入 `.env` 的 `YYDSMAIL_API_KEY`
 2. 未配置 `YESCAPTCHA_KEY` 时，运行前必须先启动本地 Turnstile Solver
 3. 仅供学习研究使用

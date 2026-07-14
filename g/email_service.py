@@ -1,4 +1,14 @@
-"""邮箱服务类 - 适配 cloudflare_temp_email"""
+"""邮箱服务类 - 适配 YYDS Mail (https://vip.215.im/docs)
+
+整体替换原 cloudflare_temp_email 后端：
+- 鉴权：API Key（X-API-Key 头，AC- 前缀）
+- 创建临时邮箱：POST /v1/accounts（域名自动从公开接口 GET /v1/domains 选取）
+- 获取验证码：GET /v1/messages/next?address=&wait=30（长轮询，服务端已抽取 verificationCode）
+- 删除邮箱：DELETE /v1/accounts/{id}（用 temp token Bearer）
+
+保留 create_email / fetch_verification_code / delete_email 方法签名，
+grok.py 无需任何改动。
+"""
 import os
 import re
 import time
@@ -28,7 +38,6 @@ def _normalize_mail_text(text: str) -> str:
     """HTML 粗剥离，便于从邮件正文抽码。"""
     if not text:
         return ""
-    # 明显是 HTML 时去掉标签
     if "<" in text and ">" in text:
         text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", text)
         text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
@@ -111,188 +120,230 @@ def extract_verification_code(text: str):
 
 
 class EmailService:
+    """YYDS Mail 临时邮箱服务。
+
+    对外方法（与旧 cloudflare_temp_email 实现保持一致）：
+        create_email() -> (token, address)
+        fetch_verification_code(address, max_attempts=4) -> code | None
+        delete_email(address) -> bool
+    """
+
+    BASE_URL_DEFAULT = "https://maliapi.215.im/v1"
+
     def __init__(self):
         load_dotenv()
-        self.base_url = (
-            os.getenv("MAIL_BASE_URL")
-            or os.getenv("WORKER_DOMAIN")
-            or ""
-        ).rstrip("/")
-        if self.base_url and not self.base_url.startswith("http"):
-            self.base_url = f"https://{self.base_url}"
+        api_key = os.getenv("YYDSMAIL_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError(
+                "Missing: YYDSMAIL_API_KEY（在 https://vip.215.im/api-keys 创建，AC- 前缀）"
+            )
+        if not api_key.startswith("AC-"):
+            api_key = "AC-" + api_key
+        self.api_key = api_key
 
-        self.admin_password = (
-            os.getenv("MAIL_ADMIN_PASSWORD")
-            or os.getenv("ADMIN_PASSWORD")
-            or os.getenv("FREEMAIL_TOKEN")
-        )
-        self.domain = os.getenv("MAIL_DOMAIN", "").strip()
-        self.site_password = os.getenv("MAIL_SITE_PASSWORD", "").strip()
+        base = os.getenv("YYDSMAIL_BASE_URL", "").strip().rstrip("/")
+        if not base:
+            self.base_url = self.BASE_URL_DEFAULT
+        else:
+            if not base.startswith("http"):
+                base = "https://" + base
+            self.base_url = base.rstrip("/")
 
-        if not self.base_url:
-            raise ValueError("Missing: MAIL_BASE_URL (or WORKER_DOMAIN)")
-        if not self.admin_password:
-            raise ValueError("Missing: MAIL_ADMIN_PASSWORD (or ADMIN_PASSWORD)")
-        if not self.domain:
-            raise ValueError("Missing: MAIL_DOMAIN")
-
-        self.admin_headers = {
-            "x-admin-auth": self.admin_password,
+        self._headers = {
+            "X-API-Key": self.api_key,
             "Content-Type": "application/json",
-            "x-lang": "zh",
         }
-        if self.site_password:
-            self.admin_headers["x-custom-auth"] = self.site_password
+        self._domains = None  # 可用域名缓存
+        self._mailboxes = {}  # address -> {token, id}
 
-        # address -> {jwt, address_id}
-        self._mailboxes = {}
-
-    def _auth_headers(self, jwt: str) -> dict:
-        headers = {
-            "Authorization": f"Bearer {jwt}",
-            "x-lang": "zh",
-        }
-        if self.site_password:
-            headers["x-custom-auth"] = self.site_password
-        return headers
+    # ---------------- 内部工具 ----------------
 
     @staticmethod
-    def _random_name(length: int = 12) -> str:
+    def _random_localpart(length: int = 12) -> str:
         alphabet = string.ascii_lowercase + string.digits
         return "".join(random.choices(alphabet, k=length))
 
-    def create_email(self):
-        """创建临时邮箱 POST /admin/new_address"""
+    def _temp_headers(self, token: str) -> dict:
+        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    def _fetch_domains(self):
+        """GET /v1/domains（公开免鉴权）。返回可收信域名列表。"""
         try:
-            res = requests.post(
-                f"{self.base_url}/admin/new_address",
-                headers=self.admin_headers,
-                json={
-                    "name": self._random_name(),
-                    "domain": self.domain,
-                    "enablePrefix": False,
-                },
+            res = requests.get(
+                f"{self.base_url}/domains",
+                headers=self._headers,
                 timeout=15,
             )
             if res.status_code != 200:
-                print(f"[-] 创建邮箱失败: {res.status_code} - {res.text}")
-                return None, None
-
-            data = res.json()
-            email = data.get("address")
-            jwt = data.get("jwt")
-            address_id = data.get("address_id")
-            if not email or not jwt:
-                print(f"[-] 创建邮箱失败: 响应缺少 address/jwt - {data}")
-                return None, None
-
-            self._mailboxes[email] = {
-                "jwt": jwt,
-                "address_id": address_id,
-            }
-            return jwt, email
+                print(f"[-] 获取域名列表失败: {res.status_code} - {res.text[:120]}")
+                return []
+            payload = res.json() or {}
+            data = payload.get("data")
+            if isinstance(data, dict):  # 某些封装可能包一层
+                data = data.get("domains") or data.get("items") or []
+            if not isinstance(data, list):
+                return []
+            usable = []
+            for d in data:
+                if isinstance(d, str):
+                    usable.append(d)
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                name = d.get("domain") or d.get("name")
+                if not name:
+                    continue
+                # 只选可收信且 MX 未被判定失效的域名
+                if d.get("receivingReady") is False:
+                    continue
+                if d.get("isMxValid") is False:
+                    continue
+                dns = d.get("dnsRecords") or {}
+                if dns.get("mxValid") is False:
+                    continue
+                usable.append(name)
+            return usable
         except Exception as e:
-            print(f"[-] 创建邮箱失败: {e}")
+            print(f"[-] 获取域名列表异常: {e}")
+            return []
+
+    def _pick_domain(self):
+        if self._domains is None:
+            self._domains = self._fetch_domains()
+        if not self._domains:
+            return None
+        return random.choice(self._domains)
+
+    # ---------------- 对外接口 ----------------
+
+    def create_email(self):
+        """创建临时邮箱 POST /v1/accounts。
+
+        返回 (token, address)，与旧版 (jwt, email) 签名兼容。
+        grok.py 实际只使用 address，token 仅内部保存用于取信/删除。
+        """
+        domain = self._pick_domain()
+        if not domain:
+            print("[-] 创建邮箱失败: 没有可用域名（GET /v1/domains 返回空）")
             return None, None
 
-    def _extract_code_from_mail(self, mail: dict):
-        # subject 优先：xAI 把验证码放在主题最前面
-        for field in ("subject", "text", "html"):
-            code = extract_verification_code(mail.get(field) or "")
-            if code:
-                return code.replace("-", "")
-        # 组合字段再试一次，避免 code 跨字段
-        combined = "\n".join(
-            str(mail.get(f) or "") for f in ("subject", "text", "html")
-        )
-        code = extract_verification_code(combined)
-        return code.replace("-", "") if code else None
+        local_part = self._random_localpart()
+        try:
+            res = requests.post(
+                f"{self.base_url}/accounts",
+                headers=self._headers,
+                json={"localPart": local_part, "domain": domain},
+                timeout=15,
+            )
+            if res.status_code not in (200, 201):
+                print(f"[-] 创建邮箱失败: {res.status_code} - {res.text[:200]}")
+                return None, None
 
-    def fetch_verification_code(self, email, max_attempts=40):
-        """轮询收件箱获取验证码 GET /api/parsed_mails"""
+            data = (res.json() or {}).get("data") or {}
+            address = data.get("address")
+            token = data.get("token")
+            inbox_id = data.get("id")
+            if not address or not token:
+                print(f"[-] 创建邮箱失败: 响应缺少 address/token - {data}")
+                return None, None
+
+            self._mailboxes[address] = {"token": token, "id": inbox_id}
+            return token, address
+        except Exception as e:
+            print(f"[-] 创建邮箱异常: {e}")
+            return None, None
+
+    def fetch_verification_code(self, email, max_attempts=4):
+        """GET /v1/messages/next?address=&wait=30：长轮询取下一条未读并自动标记已读。
+
+        服务端返回的 verificationCode 字段优先；缺失时用本地
+        extract_verification_code 兜底。无未读时返回 204，循环重试。
+        """
         box = self._mailboxes.get(email)
-        if not box or not box.get("jwt"):
-            print(f"[-] 无法获取验证码: 未找到邮箱 JWT ({email})")
+        if not box or not box.get("token"):
+            print(f"[-] 无法获取验证码: 未找到邮箱 token ({email})")
             return None
 
-        headers = self._auth_headers(box["jwt"])
-        interval = 2
+        headers = self._temp_headers(box["token"])
 
         for attempt in range(max_attempts):
             try:
                 res = requests.get(
-                    f"{self.base_url}/api/parsed_mails",
-                    params={"limit": 10, "offset": 0},
+                    f"{self.base_url}/messages/next",
+                    params={"address": email, "wait": 30},
                     headers=headers,
-                    timeout=15,
+                    timeout=45,  # wait 最长 30s，留余量
                 )
+                if res.status_code == 204:
+                    # 等待窗口内没有新邮件，稍候重试
+                    time.sleep(1)
+                    continue
                 if res.status_code == 429:
-                    time.sleep(min(interval * 2, 10))
-                    interval = min(interval * 2, 10)
+                    body = {}
+                    try:
+                        body = res.json() or {}
+                    except Exception:
+                        pass
+                    if body.get("errorCode") == "quota_exhausted":
+                        print(
+                            f"[-] YYDS Mail 额度用尽，重置于 {body.get('resetAt','?')}，"
+                            f"购买调用包或升级套餐可恢复"
+                        )
+                        return None
+                    try:
+                        retry = int(res.headers.get("Retry-After", "3"))
+                    except Exception:
+                        retry = 3
+                    time.sleep(min(max(retry, 1), 15))
                     continue
                 if res.status_code == 200:
-                    payload = res.json()
-                    results = payload.get("results") or []
-                    for mail in results:
-                        code = self._extract_code_from_mail(mail)
-                        if code:
-                            return code
-            except Exception:
-                pass
-
-            time.sleep(interval)
-            # 轻微退避，避免打爆 API
-            if attempt > 0 and attempt % 5 == 0:
-                interval = min(interval + 1, 5)
+                    payload = res.json() or {}
+                    data = payload.get("data") or {}
+                    msg = data.get("message") or {}
+                    # 1) 服务端抽取的验证码优先
+                    code = msg.get("verificationCode")
+                    if code:
+                        return str(code).replace("-", "")
+                    # 2) 本地兜底抽取（subject / text / html）
+                    for field in ("subject", "text", "html"):
+                        c = extract_verification_code(msg.get(field) or "")
+                        if c:
+                            return c.replace("-", "")
+                    combined = "\n".join(
+                        str(msg.get(f) or "") for f in ("subject", "text", "html")
+                    )
+                    c = extract_verification_code(combined)
+                    if c:
+                        return c.replace("-", "")
+                    # 收到邮件但没抽到码，继续等下一封
+                    time.sleep(1)
+                    continue
+                # 其它状态码
+                print(f"[-] 取信异常: {res.status_code} - {res.text[:120]}")
+                time.sleep(2)
+            except Exception as e:
+                print(f"[-] 取信异常: {e}")
+                time.sleep(2)
 
         return None
 
     def delete_email(self, address):
-        """删除邮箱 DELETE /api/delete_address（优先用地址 JWT）"""
+        """删除临时邮箱 DELETE /v1/accounts/{id}（用 temp token Bearer）。"""
         if not address:
             return False
-
         box = self._mailboxes.pop(address, None)
+        if not box:
+            return False
+        inbox_id = box.get("id")
+        token = box.get("token")
+        if not inbox_id or not token:
+            return False
         try:
-            if box and box.get("jwt"):
-                res = requests.delete(
-                    f"{self.base_url}/api/delete_address",
-                    headers=self._auth_headers(box["jwt"]),
-                    timeout=15,
-                )
-                if res.status_code == 200 and res.json().get("success"):
-                    return True
-
-            # 回退：admin 按 id 删除
-            address_id = (box or {}).get("address_id")
-            if not address_id:
-                address_id = self._lookup_address_id(address)
-            if not address_id:
-                return False
-
             res = requests.delete(
-                f"{self.base_url}/admin/delete_address/{address_id}",
-                headers=self.admin_headers,
+                f"{self.base_url}/accounts/{inbox_id}",
+                headers=self._temp_headers(token),
                 timeout=15,
             )
-            return res.status_code == 200 and res.json().get("success")
+            return res.status_code in (200, 204)
         except Exception:
             return False
-
-    def _lookup_address_id(self, address: str):
-        try:
-            res = requests.get(
-                f"{self.base_url}/admin/address",
-                params={"limit": 20, "offset": 0, "query": address},
-                headers=self.admin_headers,
-                timeout=15,
-            )
-            if res.status_code != 200:
-                return None
-            results = (res.json() or {}).get("results") or []
-            for row in results:
-                if row.get("name") == address:
-                    return row.get("id")
-        except Exception:
-            return None
-        return None
